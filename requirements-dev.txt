@@ -3,6 +3,6 @@
 
 -r requirements.txt
 
-pytest==8.3.2
+pytest==9.2.0
 pytest-cov==7.1.0
 ruff==0.6.9
