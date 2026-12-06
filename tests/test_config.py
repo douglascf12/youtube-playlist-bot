@@ -81,7 +81,7 @@ class TestLoadChannelPlaylistMap:
         with pytest.raises(ValueError) as exc:
             load_channel_playlist_map()
         assert "channel_id inválido" in str(exc.value)
-        assert "playlist_id inválido" in str(exc.value)
+        assert "playlist inválida" in str(exc.value)
 
 
 class TestLoadChannelConfigThemed:
@@ -143,4 +143,20 @@ class TestLoadChannelConfigThemed:
     def test_rejects_mixed_non_object_group(self, monkeypatch):
         self._set(monkeypatch, {"A": {"playlist": PL, "channels": [CH]}, "B": "texto"})
         with pytest.raises(ValueError, match="esperado objeto"):
+            load_channel_config()
+
+
+class TestSpecialPlaylists:
+    @pytest.mark.parametrize("pid", ["WL", "LL"])
+    def test_flat_rejects_special_playlist_with_clear_message(self, monkeypatch, pid):
+        monkeypatch.setenv("YT_CHANNEL_PLAYLIST_MAP", json.dumps({CH: pid}))
+        with pytest.raises(ValueError, match="não pode receber vídeos"):
+            load_channel_config()
+
+    def test_themed_rejects_watch_later(self, monkeypatch):
+        monkeypatch.setenv(
+            "YT_CHANNEL_PLAYLIST_MAP",
+            json.dumps({"Depois": {"playlist": "WL", "channels": [CH]}}),
+        )
+        with pytest.raises(ValueError, match="Assistir mais tarde"):
             load_channel_config()

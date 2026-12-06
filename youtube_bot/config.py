@@ -55,6 +55,21 @@ _CHANNEL_ID_RE = re.compile(r"^UC[\w-]{22}$")
 # IDs de playlist: letras, números, "_" e "-"
 _PLAYLIST_ID_RE = re.compile(r"^[\w-]{10,}$")
 
+# Playlists especiais da conta que a API não deixa gravar
+_SPECIAL_PLAYLISTS = {"WL": "Assistir mais tarde", "LL": "Vídeos curtidos"}
+
+
+def _playlist_error(playlist_id: Any) -> str | None:
+    """Mensagem de erro para um playlist_id inválido, ou None se for válido."""
+    if playlist_id in _SPECIAL_PLAYLISTS:
+        return (
+            f"{playlist_id!r} ({_SPECIAL_PLAYLISTS[playlist_id]}) não pode receber vídeos "
+            "pela API; use uma playlist comum"
+        )
+    if not isinstance(playlist_id, str) or not _PLAYLIST_ID_RE.match(playlist_id):
+        return f"playlist inválida: {playlist_id!r}"
+    return None
+
 
 def get_required_env(name: str) -> str:
     """
@@ -89,8 +104,8 @@ def _parse_flat(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
     for channel_id, playlist_id in data.items():
         if not isinstance(channel_id, str) or not _CHANNEL_ID_RE.match(channel_id):
             errors.append(f"channel_id inválido: {channel_id!r}")
-        if not isinstance(playlist_id, str) or not _PLAYLIST_ID_RE.match(playlist_id):
-            errors.append(f"playlist_id inválido para {channel_id!r}: {playlist_id!r}")
+        if err := _playlist_error(playlist_id):
+            errors.append(f"canal {channel_id!r}: {err}")
     return ChannelConfig(channel_playlist=dict(data))
 
 
@@ -108,8 +123,8 @@ def _parse_themes(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
             continue
         playlist_id = group.get("playlist")
         channels = group.get("channels")
-        if not isinstance(playlist_id, str) or not _PLAYLIST_ID_RE.match(playlist_id):
-            errors.append(f"tema {theme!r}: playlist inválida: {playlist_id!r}")
+        if err := _playlist_error(playlist_id):
+            errors.append(f"tema {theme!r}: {err}")
             continue
         if not isinstance(channels, list) or not channels:
             errors.append(f"tema {theme!r}: 'channels' deve ser uma lista não vazia")
