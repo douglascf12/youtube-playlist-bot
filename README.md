@@ -115,14 +115,11 @@ youtube-playlist-bot/
 │   └── processor.py     # regras de negócio, orquestração e resumo da execução
 ├── tests/               # testes unitários (pytest)
 ├── watcher.py           # entrypoint (chamado pelo GitHub Actions)
-├── AGENTS.md            # instruções para agentes de IA (fonte única)
-├── CLAUDE.md            # aponta para AGENTS.md
 ├── bootstrap.py         # gera o GOOGLE_TOKEN_JSON localmente
 ├── pyproject.toml       # configuração do ruff e do pytest
 ├── requirements.txt     # dependências de produção
 ├── requirements-dev.txt # dependências de desenvolvimento
 └── .github/
-    ├── copilot-instructions.md  # aponta para AGENTS.md
     ├── dependabot.yml   # atualização mensal, agrupada em um PR por ecossistema
     └── workflows/
         ├── youtube.yml  # execução do bot a cada 3 horas

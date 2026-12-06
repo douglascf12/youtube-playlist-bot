@@ -45,6 +45,9 @@ coverage.xml
 .interno/
 ANALISE_*.md
 
-# Arquivos locais de agentes de IA (as instruções compartilhadas ficam em AGENTS.md)
+# Arquivos de agentes de IA (ficam só na máquina local)
+AGENTS.md
+CLAUDE.md
 CLAUDE.local.md
-.claude/settings.local.json
+.claude/
+.github/copilot-instructions.md
