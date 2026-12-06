@@ -8,6 +8,8 @@ validada das variáveis de ambiente obrigatórias.
 import json
 import os
 import re
+from dataclasses import dataclass, field
+from typing import Any
 
 # Escopo OAuth2 necessário para leitura e escrita em playlists
 SCOPES: list[str] = ["https://www.googleapis.com/auth/youtube"]
@@ -72,9 +74,71 @@ def get_required_env(name: str) -> str:
     return value
 
 
-def load_channel_playlist_map() -> dict[str, str]:
+@dataclass(frozen=True)
+class ChannelConfig:
+    """Configuração de canais já validada."""
+
+    # channel_id → playlist_id (um canal alimenta exatamente uma playlist)
+    channel_playlist: dict[str, str]
+    # playlist_id → nome do tema (vazio no formato simples)
+    playlist_theme: dict[str, str] = field(default_factory=dict)
+
+
+def _parse_flat(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
+    """Formato simples: {"UC...": "PL..."}."""
+    for channel_id, playlist_id in data.items():
+        if not isinstance(channel_id, str) or not _CHANNEL_ID_RE.match(channel_id):
+            errors.append(f"channel_id inválido: {channel_id!r}")
+        if not isinstance(playlist_id, str) or not _PLAYLIST_ID_RE.match(playlist_id):
+            errors.append(f"playlist_id inválido para {channel_id!r}: {playlist_id!r}")
+    return ChannelConfig(channel_playlist=dict(data))
+
+
+def _parse_themes(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
     """
-    Lê e valida YT_CHANNEL_PLAYLIST_MAP (JSON channel_id → playlist_id).
+    Formato por tema:
+    {"Tema": {"playlist": "PL...", "channels": ["UC...", ...]}, ...}
+    """
+    channel_playlist: dict[str, str] = {}
+    playlist_theme: dict[str, str] = {}
+
+    for theme, group in data.items():
+        if not isinstance(group, dict):
+            errors.append(f"tema {theme!r}: esperado objeto com 'playlist' e 'channels'")
+            continue
+        playlist_id = group.get("playlist")
+        channels = group.get("channels")
+        if not isinstance(playlist_id, str) or not _PLAYLIST_ID_RE.match(playlist_id):
+            errors.append(f"tema {theme!r}: playlist inválida: {playlist_id!r}")
+            continue
+        if not isinstance(channels, list) or not channels:
+            errors.append(f"tema {theme!r}: 'channels' deve ser uma lista não vazia")
+            continue
+        if playlist_id in playlist_theme:
+            errors.append(
+                f"tema {theme!r}: playlist {playlist_id!r} já usada no tema "
+                f"{playlist_theme[playlist_id]!r}"
+            )
+            continue
+        playlist_theme[playlist_id] = theme
+
+        for channel_id in channels:
+            if not isinstance(channel_id, str) or not _CHANNEL_ID_RE.match(channel_id):
+                errors.append(f"tema {theme!r}: channel_id inválido: {channel_id!r}")
+            elif channel_id in channel_playlist:
+                errors.append(f"channel_id {channel_id!r} aparece em mais de um tema")
+            else:
+                channel_playlist[channel_id] = playlist_id
+
+    return ChannelConfig(channel_playlist, playlist_theme)
+
+
+def load_channel_config() -> ChannelConfig:
+    """
+    Lê e valida YT_CHANNEL_PLAYLIST_MAP. Aceita dois formatos:
+
+    - simples:  {"UC...": "PL...", ...}
+    - por tema: {"Tecnologia": {"playlist": "PL...", "channels": ["UC...", ...]}, ...}
 
     Falha cedo, com mensagem clara, em vez de deixar um JSON malformado ou um
     ID inválido estourar no meio da execução (gastando quota à toa).
@@ -98,13 +162,15 @@ def load_channel_playlist_map() -> dict[str, str]:
         raise ValueError("YT_CHANNEL_PLAYLIST_MAP deve ser um objeto JSON não vazio.")
 
     errors: list[str] = []
-    for channel_id, playlist_id in data.items():
-        if not isinstance(channel_id, str) or not _CHANNEL_ID_RE.match(channel_id):
-            errors.append(f"channel_id inválido: {channel_id!r}")
-        if not isinstance(playlist_id, str) or not _PLAYLIST_ID_RE.match(playlist_id):
-            errors.append(f"playlist_id inválido para {channel_id!r}: {playlist_id!r}")
+    is_themed = any(isinstance(v, dict) for v in data.values())
+    cfg = _parse_themes(data, errors) if is_themed else _parse_flat(data, errors)
 
     if errors:
         raise ValueError("YT_CHANNEL_PLAYLIST_MAP inválido:\n  - " + "\n  - ".join(errors))
 
-    return data
+    return cfg
+
+
+def load_channel_playlist_map() -> dict[str, str]:
+    """Atalho: apenas o mapeamento channel_id → playlist_id."""
+    return load_channel_config().channel_playlist

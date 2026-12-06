@@ -202,7 +202,9 @@ def _record_run(state: dict[str, Any], report: RunReport) -> None:
     }
 
 
-def write_github_summary(report: RunReport) -> None:
+def write_github_summary(
+    report: RunReport, playlist_theme: dict[str, str] | None = None
+) -> None:
     """Escreve um resumo em Markdown na página da execução do GitHub Actions."""
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
@@ -215,12 +217,16 @@ def write_github_summary(report: RunReport) -> None:
         f"- Canais com falha: **{len(report.failed)}**",
         f"- Quota esgotada: **{'sim' if report.quota_exceeded else 'não'}**",
         "",
-        "| Canal | Adicionados | Ignorados | Erro |",
-        "|---|---|---|---|",
+        "| Tema | Canal | Adicionados | Ignorados | Erro |",
+        "|---|---|---|---|---|",
     ]
+    themes = playlist_theme or {}
     for c in report.channels:
         skipped = ", ".join(f"{k}: {v}" for k, v in c.skipped.items()) or "-"
-        lines.append(f"| `{c.channel_id}` | {len(c.added)} | {skipped} | {c.error or '-'} |")
+        theme = themes.get(c.playlist_id, "-")
+        lines.append(
+            f"| {theme} | `{c.channel_id}` | {len(c.added)} | {skipped} | {c.error or '-'} |"
+        )
 
     with open(summary_path, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -233,8 +239,13 @@ def main() -> int:
     """
     logger.info("Iniciando youtube-playlist-bot")
 
-    channel_playlist_map = config.load_channel_playlist_map()
-    logger.info("Canais configurados: %d", len(channel_playlist_map))
+    channel_cfg = config.load_channel_config()
+    channel_playlist_map = channel_cfg.channel_playlist
+    logger.info(
+        "Canais configurados: %d em %d playlist(s)",
+        len(channel_playlist_map),
+        len(set(channel_playlist_map.values())),
+    )
 
     state = load_state()
     report = RunReport()
@@ -247,7 +258,7 @@ def main() -> int:
         save_state(state)
         logger.info("State salvo.")
 
-    write_github_summary(report)
+    write_github_summary(report, channel_cfg.playlist_theme)
     logger.info(
         "Execução concluída: %d adicionado(s), %d canal(is) com falha%s.",
         report.total_added,

@@ -392,3 +392,20 @@ class TestMain:
         with pytest.raises(RuntimeError):
             main()
         assert (tmp_path / "state.json").exists()
+
+    def test_summary_shows_theme(self, env, monkeypatch):
+        from youtube_bot.processor import ChannelResult, RunReport, main
+
+        _, summary = env
+        pl = "PL" + "t" * 16
+        monkeypatch.setenv(
+            "YT_CHANNEL_PLAYLIST_MAP",
+            json.dumps({"Tecnologia": {"playlist": pl, "channels": [CH_A]}}),
+        )
+        self._fake_run(
+            monkeypatch,
+            lambda: RunReport(channels=[ChannelResult(CH_A, pl, added=["v1"])]),
+        )
+
+        assert main() == 0
+        assert "| Tecnologia |" in summary.read_text()

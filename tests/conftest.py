@@ -19,7 +19,7 @@ def state_with_channel() -> dict:
     """State com um canal já contendo vídeos processados."""
     return {
         "UCchannel1": {
-            "processed": {"vid_001", "vid_002", "vid_003"},
+            "processed": ["vid_001", "vid_002", "vid_003"],
         }
     }
 

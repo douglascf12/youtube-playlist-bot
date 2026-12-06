@@ -8,10 +8,17 @@ import json
 
 import pytest
 
-from youtube_bot.config import _int_env, get_required_env, load_channel_playlist_map
+from youtube_bot.config import (
+    _int_env,
+    get_required_env,
+    load_channel_config,
+    load_channel_playlist_map,
+)
 
 CH = "UC" + "a" * 22
+CH2 = "UC" + "c" * 22
 PL = "PL" + "b" * 32
+PL2 = "PL" + "d" * 32
 
 
 class TestGetRequiredEnv:
@@ -75,3 +82,65 @@ class TestLoadChannelPlaylistMap:
             load_channel_playlist_map()
         assert "channel_id inválido" in str(exc.value)
         assert "playlist_id inválido" in str(exc.value)
+
+
+class TestLoadChannelConfigThemed:
+    def _set(self, monkeypatch, data):
+        monkeypatch.setenv("YT_CHANNEL_PLAYLIST_MAP", json.dumps(data))
+
+    def test_valid_themed_map(self, monkeypatch):
+        self._set(
+            monkeypatch,
+            {
+                "Tecnologia": {"playlist": PL, "channels": [CH]},
+                "Games": {"playlist": PL2, "channels": [CH2]},
+            },
+        )
+        cfg = load_channel_config()
+        assert cfg.channel_playlist == {CH: PL, CH2: PL2}
+        assert cfg.playlist_theme == {PL: "Tecnologia", PL2: "Games"}
+
+    def test_flat_map_has_no_themes(self, monkeypatch):
+        self._set(monkeypatch, {CH: PL})
+        assert load_channel_config().playlist_theme == {}
+
+    def test_rejects_channel_in_two_themes(self, monkeypatch):
+        self._set(
+            monkeypatch,
+            {
+                "A": {"playlist": PL, "channels": [CH]},
+                "B": {"playlist": PL2, "channels": [CH]},
+            },
+        )
+        with pytest.raises(ValueError, match="mais de um tema"):
+            load_channel_config()
+
+    def test_rejects_playlist_reused_across_themes(self, monkeypatch):
+        self._set(
+            monkeypatch,
+            {
+                "A": {"playlist": PL, "channels": [CH]},
+                "B": {"playlist": PL, "channels": [CH2]},
+            },
+        )
+        with pytest.raises(ValueError, match="já usada"):
+            load_channel_config()
+
+    @pytest.mark.parametrize(
+        "group",
+        [
+            {"playlist": "x", "channels": [CH]},
+            {"playlist": PL, "channels": []},
+            {"playlist": PL, "channels": ["@canal"]},
+            {"playlist": PL},
+        ],
+    )
+    def test_rejects_invalid_groups(self, monkeypatch, group):
+        self._set(monkeypatch, {"Tema": group})
+        with pytest.raises(ValueError):
+            load_channel_config()
+
+    def test_rejects_mixed_non_object_group(self, monkeypatch):
+        self._set(monkeypatch, {"A": {"playlist": PL, "channels": [CH]}, "B": "texto"})
+        with pytest.raises(ValueError, match="esperado objeto"):
+            load_channel_config()
