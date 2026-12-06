@@ -40,3 +40,11 @@ coverage.xml
 .vscode/
 *.swp
 *.swo
+
+# Documentos técnicos e anotações locais (não vão para o remoto)
+.interno/
+ANALISE_*.md
+
+# Arquivos locais de agentes de IA (as instruções compartilhadas ficam em AGENTS.md)
+CLAUDE.local.md
+.claude/settings.local.json
