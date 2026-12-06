@@ -105,10 +105,35 @@ CHANNEL = "UC" + "a" * 22
 PLAYLIST = "PLtest_playlist"
 
 
+def videos_list_response(status: dict[str, str] | None = None):
+    """
+    side_effect para youtube.videos().list(id=...): devolve os IDs pedidos como
+    disponíveis ("none"), exceto os sobrescritos em `status`. Um valor None em
+    `status` simula vídeo indisponível (fora da resposta).
+    """
+    status = status or {}
+
+    def _list(**kwargs):
+        ids = kwargs["id"].split(",")
+        request = MagicMock()
+        request.execute.return_value = {
+            "items": [
+                {"id": i, "snippet": {"liveBroadcastContent": status.get(i, "none")}}
+                for i in ids
+                if not (i in status and status[i] is None)
+            ]
+        }
+        return request
+
+    return _list
+
+
 @pytest.fixture
 def youtube_mock():
     """Mock do cliente YouTube (a playlist de uploads é derivada, sem API)."""
-    return MagicMock()
+    yt = MagicMock()
+    yt.videos().list.side_effect = videos_list_response()
+    return yt
 
 
 # ---------------------------------------------------------------------------
@@ -659,3 +684,62 @@ class TestRunWithPlaylistSources:
         monkeypatch.setattr("youtube_bot.processor.process_source_playlist", boom)
         report = run(MagicMock(), {CH_A: "PL1"}, {}, {SHOW: "PL1"})
         assert [c.channel_id for c in report.failed] == [SHOW]
+
+
+# ---------------------------------------------------------------------------
+# Lives/estreias agendadas, vídeos indisponíveis e recusados
+# ---------------------------------------------------------------------------
+
+class TestBroadcastAndUnaddable:
+    def _process(self, yt, items, state=None):
+        yt.playlistItems().list().execute.return_value = {"items": items}
+        s = state if state is not None else {}
+        return process_channel(yt, CHANNEL, PLAYLIST, s, set(), set()), s
+
+    def test_upcoming_is_skipped_without_marking(self, youtube_mock):
+        youtube_mock.videos().list.side_effect = videos_list_response({"live1": "upcoming"})
+        result, state = self._process(
+            youtube_mock, [make_playlist_item("live1", 0), make_playlist_item("ep1", 1)]
+        )
+        assert result.added == ["ep1"]
+        assert result.skipped == {"agendado": 1}
+        assert not is_processed(state, CHANNEL, "live1")
+
+    def test_live_now_is_added(self, youtube_mock):
+        youtube_mock.videos().list.side_effect = videos_list_response({"live1": "live"})
+        result, _ = self._process(youtube_mock, [make_playlist_item("live1", 0)])
+        assert result.added == ["live1"]
+
+    def test_unavailable_video_is_skipped_and_marked(self, youtube_mock):
+        youtube_mock.videos().list.side_effect = videos_list_response({"gone": None})
+        result, state = self._process(youtube_mock, [make_playlist_item("gone", 1)])
+        assert result.added == []
+        assert result.skipped == {"indisponível": 1}
+        assert is_processed(state, CHANNEL, "gone")
+
+    def test_no_status_call_when_everything_processed(self, youtube_mock):
+        state = {CHANNEL: {"processed": ["v1"]}}
+        self._process(youtube_mock, [make_playlist_item("v1", 1)], state)
+        youtube_mock.videos().list.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "status,reason", [(400, "failedPrecondition"), (404, "videoNotFound")]
+    )
+    def test_refused_video_does_not_break_source(self, youtube_mock, status, reason):
+        youtube_mock.playlistItems().insert().execute.side_effect = [
+            make_http_error(status, reason),
+            None,
+        ]
+        result, state = self._process(
+            youtube_mock, [make_playlist_item("bad", 0), make_playlist_item("ok", 1)]
+        )
+        assert result.added == ["ok"]
+        assert result.skipped == {"recusado pelo YouTube": 1}
+        assert is_processed(state, CHANNEL, "bad")
+
+    def test_other_400_still_propagates(self, youtube_mock):
+        youtube_mock.playlistItems().insert().execute.side_effect = make_http_error(
+            400, "invalidValue"
+        )
+        with pytest.raises(HttpError):
+            self._process(youtube_mock, [make_playlist_item("v", 0)])

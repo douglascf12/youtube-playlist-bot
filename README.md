@@ -6,7 +6,7 @@ Bot em Python que monitora canais do YouTube e adiciona automaticamente os víde
 
 1. Lê um mapeamento `canal → playlist` de variáveis de ambiente
 2. Para cada canal, busca os uploads mais recentes; para cada playlist de programa, os episódios mais recentes
-3. Filtra vídeos já processados, muito antigos, já presentes na playlist, ou curtidos pelo usuário
+3. Filtra vídeos já processados, indisponíveis, muito antigos, já presentes na playlist, ou curtidos pelo usuário. Lives e estreias agendadas ficam para depois e entram quando forem ao ar; um vídeo que o YouTube se recusa a inserir é pulado sem afetar os demais
 4. Insere os elegíveis na playlist correspondente
 5. Move para a playlist certa os vídeos de canais monitorados que estão na playlist de outro tema (ex.: depois de mudar um canal de tema)
 6. Persiste o estado entre execuções via `state.json` (cache do GitHub Actions, regravado a cada execução)

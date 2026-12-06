@@ -4,7 +4,7 @@ youtube_bot.youtube_api
 Todas as operações de I/O com a YouTube Data API v3.
 
 Custo de quota (unidades) por chamada:
-  - playlistItems.list / videos.list → 1
+  - playlistItems.list / videos.list → 1 (videos.list aceita até 50 IDs por chamada)
   - playlistItems.insert             → 50
   - playlistItems.delete             → 50
 Quota padrão do projeto: 10.000 unidades/dia.
@@ -43,6 +43,15 @@ class PlaylistEntry:
     owner_channel_id: str | None  # canal dono do vídeo (None se privado/removido)
 
 
+def _error_reasons(err: HttpError) -> set[str]:
+    """Extrai os campos `reason` do corpo de um erro da API (vazio se ilegível)."""
+    try:
+        payload = json.loads(err.content.decode("utf-8"))
+        return {e.get("reason") for e in payload["error"].get("errors", [])}
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return set()
+
+
 def is_quota_error(err: HttpError) -> bool:
     """
     Distingue 403 de quota de outros 403 (ex.: playlist sem permissão).
@@ -55,12 +64,20 @@ def is_quota_error(err: HttpError) -> bool:
         return True
     if status != 403:
         return False
-    try:
-        payload = json.loads(err.content.decode("utf-8"))
-        reasons = {e.get("reason") for e in payload["error"].get("errors", [])}
-    except (ValueError, KeyError, AttributeError, TypeError):
-        return False
-    return bool(reasons & _QUOTA_REASONS)
+    return bool(_error_reasons(err) & _QUOTA_REASONS)
+
+
+def is_unaddable_video_error(err: HttpError) -> bool:
+    """
+    True quando o problema é o VÍDEO, não a playlist: o YouTube recusa inseri-lo
+    (400 failedPrecondition — ex.: live agendada, vídeo restrito) ou ele não
+    existe mais (404 videoNotFound). Nesses casos só aquele vídeo é pulado.
+    """
+    status = getattr(err.resp, "status", None)
+    reasons = _error_reasons(err)
+    return (status == 400 and "failedPrecondition" in reasons) or (
+        status == 404 and "videoNotFound" in reasons
+    )
 
 
 def _execute(request: Any) -> dict[str, Any]:
@@ -199,6 +216,24 @@ def get_liked_videos(youtube: Any, state: dict[str, Any]) -> set[str]:
     }
     logger.info("Liked videos carregados da API: %d", len(liked))
     return liked
+
+
+def get_broadcast_status(youtube: Any, video_ids: list[str]) -> dict[str, str]:
+    """
+    Retorna {video_id: liveBroadcastContent} ("none", "live" ou "upcoming").
+
+    Vídeos privados, removidos ou inexistentes não aparecem no resultado.
+    Custa 1 unidade a cada 50 vídeos.
+    """
+    status: dict[str, str] = {}
+    for start in range(0, len(video_ids), 50):
+        chunk = video_ids[start : start + 50]
+        resp = _execute(
+            youtube.videos().list(part="snippet", id=",".join(chunk), maxResults=50)
+        )
+        for item in resp.get("items", []):
+            status[item["id"]] = item["snippet"].get("liveBroadcastContent", "none")
+    return status
 
 
 def list_playlist_entries(youtube: Any, playlist_ids: set[str]) -> list[PlaylistEntry]:

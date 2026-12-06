@@ -29,8 +29,10 @@ from youtube_bot.youtube_api import (
     PlaylistEntry,
     QuotaExceededError,
     add_video_to_playlist,
+    get_broadcast_status,
     get_liked_videos,
     get_uploads_playlist_id,
+    is_unaddable_video_error,
     list_latest_uploads,
     list_playlist_entries,
     list_recent_playlist_videos,
@@ -132,6 +134,7 @@ def _process_items(
 
     Critérios (todos devem ser verdadeiros):
     - Não foi processado anteriormente (state)
+    - Está disponível e não é uma live/estreia agendada (esta fica para depois)
     - Não está em nenhuma playlist monitorada
     - Foi publicado há menos de MAX_VIDEO_AGE_DAYS dias
     - Não foi curtido pelo usuário autenticado
@@ -140,15 +143,33 @@ def _process_items(
     """
     result = ChannelResult(channel_id=source_id, playlist_id=playlist_id)
 
+    def video_id_of(item: dict[str, Any]) -> str:
+        return item["snippet"]["resourceId"]["videoId"]
+
+    # Uma única chamada (1 unidade) diz quais candidatos estão disponíveis
+    # e quais são lives/estreias que ainda não foram ao ar.
+    candidates = [
+        video_id_of(i) for i in items if not is_processed(state, source_id, video_id_of(i))
+    ]
+    broadcast = get_broadcast_status(youtube, candidates) if candidates else {}
+
     for item in items:
-        video_id: str = item["snippet"]["resourceId"]["videoId"]
+        video_id = video_id_of(item)
 
         if is_processed(state, source_id, video_id):
             result.skip(ALREADY_PROCESSED)
             continue
 
+        if broadcast.get(video_id) == "upcoming":
+            # Não marca como processado: entra quando a live/estreia acontecer
+            logger.info("[%s] Agendado, fica para depois: %s", source_id, video_id)
+            result.skip("agendado")
+            continue
+
         skip_reason = None
-        if video_id in existing_playlist_videos:
+        if video_id not in broadcast:
+            skip_reason = "indisponível"
+        elif video_id in existing_playlist_videos:
             skip_reason = "já em playlist"
         elif not is_recent(video_published_at(item)):
             skip_reason = "antigo"
@@ -161,7 +182,16 @@ def _process_items(
             mark_processed(state, source_id, video_id)
             continue
 
-        add_video_to_playlist(youtube, playlist_id, video_id)
+        try:
+            add_video_to_playlist(youtube, playlist_id, video_id)
+        except HttpError as exc:
+            if not is_unaddable_video_error(exc):
+                raise
+            # O problema é deste vídeo: pula só ele, sem derrubar a fonte
+            logger.warning("[%s] YouTube recusou o vídeo %s: %s", source_id, video_id, exc)
+            result.skip("recusado pelo YouTube")
+            mark_processed(state, source_id, video_id)
+            continue
         logger.info("[%s] Adicionado em %s: %s", source_id, playlist_id, video_id)
         mark_processed(state, source_id, video_id)
         existing_playlist_videos.add(video_id)

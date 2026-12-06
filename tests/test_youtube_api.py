@@ -15,9 +15,11 @@ from youtube_bot.youtube_api import (
     PlaylistEntry,
     QuotaExceededError,
     add_video_to_playlist,
+    get_broadcast_status,
     get_liked_videos,
     get_uploads_playlist_id,
     is_quota_error,
+    is_unaddable_video_error,
     list_playlist_entries,
     list_recent_playlist_videos,
     remove_playlist_item,
@@ -176,3 +178,37 @@ class TestListRecentPlaylistVideos:
         }
         result = list_recent_playlist_videos(yt, "PLshow", limit=1)
         assert result[0]["snippet"]["resourceId"]["videoId"] == "live"
+
+
+class TestBroadcastStatus:
+    def test_maps_status_and_omits_unavailable(self):
+        yt = MagicMock()
+        yt.videos().list().execute.return_value = {
+            "items": [
+                {"id": "a", "snippet": {"liveBroadcastContent": "upcoming"}},
+                {"id": "b", "snippet": {"liveBroadcastContent": "none"}},
+            ]
+        }
+        assert get_broadcast_status(yt, ["a", "b", "c"]) == {"a": "upcoming", "b": "none"}
+
+    def test_batches_of_50(self):
+        yt = MagicMock()
+        yt.videos().list().execute.return_value = {"items": []}
+        yt.videos().list.reset_mock()
+        get_broadcast_status(yt, [f"v{i}" for i in range(120)])
+        assert yt.videos().list.call_count == 3
+
+
+class TestIsUnaddableVideoError:
+    def test_failed_precondition(self):
+        assert is_unaddable_video_error(http_error(400, "failedPrecondition"))
+
+    def test_video_not_found(self):
+        assert is_unaddable_video_error(http_error(404, "videoNotFound"))
+
+    @pytest.mark.parametrize(
+        "status,reason",
+        [(404, "playlistNotFound"), (403, "forbidden"), (400, "invalidValue"), (500, None)],
+    )
+    def test_playlist_or_server_errors_are_not_video_errors(self, status, reason):
+        assert not is_unaddable_video_error(http_error(status, reason))
