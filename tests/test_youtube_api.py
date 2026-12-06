@@ -19,6 +19,7 @@ from youtube_bot.youtube_api import (
     get_uploads_playlist_id,
     is_quota_error,
     list_playlist_entries,
+    list_recent_playlist_videos,
     remove_playlist_item,
 )
 
@@ -132,3 +133,46 @@ class TestExecute:
         yt.playlistItems().insert().execute.side_effect = http_error(403, "quotaExceeded")
         with pytest.raises(QuotaExceededError):
             add_video_to_playlist(yt, "PL1", "vid")
+
+
+def source_item(video_id: str, published: str, live_added: str | None = None) -> dict:
+    """Item de playlistItems.list com snippet + contentDetails."""
+    item: dict = {
+        "snippet": {"resourceId": {"videoId": video_id}, "publishedAt": live_added or published},
+        "contentDetails": {},
+    }
+    if not live_added:
+        item["contentDetails"]["videoPublishedAt"] = published
+    return item
+
+
+class TestListRecentPlaylistVideos:
+    def test_reads_all_pages_and_sorts_newest_first(self):
+        """Playlists de programa podem ter os vídeos novos no fim."""
+        yt = MagicMock()
+        yt.playlistItems().list().execute.side_effect = [
+            {
+                "items": [source_item("old", "2026-01-01T00:00:00Z")],
+                "nextPageToken": "p2",
+            },
+            {
+                "items": [
+                    source_item("mid", "2026-06-01T00:00:00Z"),
+                    source_item("new", "2026-12-05T00:00:00Z"),
+                ]
+            },
+        ]
+        result = list_recent_playlist_videos(yt, "PLshow", limit=2)
+        assert [i["snippet"]["resourceId"]["videoId"] for i in result] == ["new", "mid"]
+
+    def test_scheduled_live_uses_added_date(self):
+        """Live agendada não tem videoPublishedAt; usa a data em que entrou na playlist."""
+        yt = MagicMock()
+        yt.playlistItems().list().execute.return_value = {
+            "items": [
+                source_item("ep", "2026-12-05T00:00:00Z"),
+                source_item("live", "", live_added="2026-12-06T00:00:00Z"),
+            ]
+        }
+        result = list_recent_playlist_videos(yt, "PLshow", limit=1)
+        assert result[0]["snippet"]["resourceId"]["videoId"] == "live"

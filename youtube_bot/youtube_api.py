@@ -92,6 +92,46 @@ def get_uploads_playlist_id(channel_id: str) -> str:
     return "UU" + channel_id[2:]
 
 
+def video_published_at(item: dict[str, Any]) -> str:
+    """
+    Data de publicação do vídeo de um playlistItem (ISO 8601).
+
+    Prefere contentDetails.videoPublishedAt (data real do vídeo); o
+    snippet.publishedAt é a data em que o item entrou na playlist (e o único
+    disponível para lives agendadas).
+    """
+    return item.get("contentDetails", {}).get("videoPublishedAt") or item["snippet"][
+        "publishedAt"
+    ]
+
+
+def list_recent_playlist_videos(
+    youtube: Any,
+    playlist_id: str,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Retorna os vídeos mais recentes de uma playlist qualquer (ex.: a playlist
+    de um programa dentro de um canal maior).
+
+    Diferente da playlist de uploads, a ordem de uma playlist comum é definida
+    pelo dono (os novos podem estar no fim). Por isso lê a playlist inteira
+    (1 unidade de quota a cada 50 vídeos) e ordena pela data de publicação.
+    """
+    items = list(
+        _paginate(
+            lambda token: youtube.playlistItems().list(
+                part="snippet,contentDetails",
+                playlistId=playlist_id,
+                maxResults=50,
+                pageToken=token,
+            )
+        )
+    )
+    items.sort(key=video_published_at, reverse=True)
+    return items[: limit or config.UPLOADS_LOOKBACK]
+
+
 def list_latest_uploads(
     youtube: Any,
     uploads_playlist_id: str,

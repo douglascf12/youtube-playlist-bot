@@ -35,6 +35,7 @@ from youtube_bot.processor import (
     is_recent,
     main,
     process_channel,
+    process_source_playlist,
     relocate_misplaced,
     run,
 )
@@ -369,7 +370,7 @@ class TestMain:
         return tmp_path, summary
 
     def _fake_run(self, monkeypatch, report_factory):
-        monkeypatch.setattr("youtube_bot.processor.run", lambda yt, m, st: report_factory())
+        monkeypatch.setattr("youtube_bot.processor.run", lambda yt, m, st, *a: report_factory())
 
     def test_success_returns_zero_and_writes_summary(self, env, monkeypatch):
         from youtube_bot.processor import ChannelResult, RunReport, main
@@ -595,3 +596,66 @@ class TestRunRelocation:
         report = run(yt, {CH_A: PL_NEWS, CH_B: PL_HIST}, {})
         assert report.quota_exceeded
         assert report.relocation.pending == 1
+
+
+# ---------------------------------------------------------------------------
+# Playlists de programa como fonte
+# ---------------------------------------------------------------------------
+
+SHOW = "PL" + "w" * 32
+
+
+class TestProcessSourcePlaylist:
+    def test_adds_recent_and_uses_playlist_as_state_key(self, youtube_mock):
+        item = make_playlist_item("ep1", 1)
+        youtube_mock.playlistItems().list().execute.return_value = {"items": [item]}
+        state: dict = {}
+
+        result = process_source_playlist(youtube_mock, SHOW, PLAYLIST, state, set(), set())
+
+        assert result.added == ["ep1"]
+        assert result.channel_id == SHOW
+        assert is_processed(state, SHOW, "ep1")
+
+    def test_skips_episode_already_in_playlist(self, youtube_mock):
+        youtube_mock.playlistItems().list().execute.return_value = {
+            "items": [make_playlist_item("ep1", 1)]
+        }
+        result = process_source_playlist(youtube_mock, SHOW, PLAYLIST, {}, set(), {"ep1"})
+        assert result.added == []
+        assert result.skipped == {"já em playlist": 1}
+
+
+class TestRunWithPlaylistSources:
+    def test_processes_channels_then_playlists(self, monkeypatch):
+        monkeypatch.setattr("youtube_bot.processor.get_liked_videos", lambda yt, st: set())
+        monkeypatch.setattr("youtube_bot.processor.list_playlist_entries", lambda yt, ids: [])
+        calls = []
+
+        def fake_channel(yt, ch, pl, *a):
+            calls.append(("canal", ch))
+            return ChannelResult(ch, pl)
+
+        def fake_playlist(yt, src, pl, *a):
+            calls.append(("playlist", src))
+            return ChannelResult(src, pl)
+
+        monkeypatch.setattr("youtube_bot.processor.process_channel", fake_channel)
+        monkeypatch.setattr("youtube_bot.processor.process_source_playlist", fake_playlist)
+
+        run(MagicMock(), {CH_A: "PL1"}, {}, {SHOW: "PL1"})
+        assert calls == [("canal", CH_A), ("playlist", SHOW)]
+
+    def test_error_in_playlist_source_is_isolated(self, monkeypatch):
+        monkeypatch.setattr("youtube_bot.processor.get_liked_videos", lambda yt, st: set())
+        monkeypatch.setattr("youtube_bot.processor.list_playlist_entries", lambda yt, ids: [])
+        monkeypatch.setattr(
+            "youtube_bot.processor.process_channel", lambda yt, ch, pl, *a: ChannelResult(ch, pl)
+        )
+
+        def boom(*a):
+            raise RuntimeError("playlist removida")
+
+        monkeypatch.setattr("youtube_bot.processor.process_source_playlist", boom)
+        report = run(MagicMock(), {CH_A: "PL1"}, {}, {SHOW: "PL1"})
+        assert [c.channel_id for c in report.failed] == [SHOW]

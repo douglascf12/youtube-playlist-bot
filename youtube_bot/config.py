@@ -101,6 +101,8 @@ class ChannelConfig:
     channel_playlist: dict[str, str]
     # playlist_id → nome do tema (vazio no formato simples)
     playlist_theme: dict[str, str] = field(default_factory=dict)
+    # playlist de origem (ex.: um programa de um canal grande) → playlist de destino
+    playlist_sources: dict[str, str] = field(default_factory=dict)
 
 
 def _parse_flat(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
@@ -116,22 +118,30 @@ def _parse_flat(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
 def _parse_themes(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
     """
     Formato por tema:
-    {"Tema": {"playlist": "PL...", "channels": ["UC...", ...]}, ...}
+    {"Tema": {"playlist": "PL...", "channels": ["UC...", ...], "playlists": ["PL...", ...]}}
+
+    "channels" monitora todos os uploads de um canal; "playlists" monitora só
+    uma playlist de outro canal (ex.: um programa). Pelo menos um é obrigatório.
     """
     channel_playlist: dict[str, str] = {}
     playlist_theme: dict[str, str] = {}
+    playlist_sources: dict[str, str] = {}
 
     for theme, group in data.items():
         if not isinstance(group, dict):
             errors.append(f"tema {theme!r}: esperado objeto com 'playlist' e 'channels'")
             continue
         playlist_id = group.get("playlist")
-        channels = group.get("channels")
+        channels = group.get("channels", [])
+        sources = group.get("playlists", [])
         if err := _playlist_error(playlist_id):
             errors.append(f"tema {theme!r}: {err}")
             continue
-        if not isinstance(channels, list) or not channels:
-            errors.append(f"tema {theme!r}: 'channels' deve ser uma lista não vazia")
+        if not isinstance(channels, list) or not isinstance(sources, list):
+            errors.append(f"tema {theme!r}: 'channels' e 'playlists' devem ser listas")
+            continue
+        if not channels and not sources:
+            errors.append(f"tema {theme!r}: informe ao menos um item em 'channels' ou 'playlists'")
             continue
         if playlist_id in playlist_theme:
             errors.append(
@@ -149,7 +159,19 @@ def _parse_themes(data: dict[str, Any], errors: list[str]) -> ChannelConfig:
             else:
                 channel_playlist[channel_id] = playlist_id
 
-    return ChannelConfig(channel_playlist, playlist_theme)
+        for source_id in sources:
+            if err := _playlist_error(source_id):
+                errors.append(f"tema {theme!r}: playlist de origem: {err}")
+            elif source_id in playlist_sources:
+                errors.append(f"playlist de origem {source_id!r} aparece em mais de um tema")
+            else:
+                playlist_sources[source_id] = playlist_id
+
+    # Uma playlist de destino não pode ser também origem (o bot leria o que escreve)
+    for source_id in playlist_sources.keys() & playlist_theme.keys():
+        errors.append(f"playlist {source_id!r} é destino de um tema e origem de outro")
+
+    return ChannelConfig(channel_playlist, playlist_theme, playlist_sources)
 
 
 def load_channel_config() -> ChannelConfig:
@@ -157,7 +179,8 @@ def load_channel_config() -> ChannelConfig:
     Lê e valida YT_CHANNEL_PLAYLIST_MAP. Aceita dois formatos:
 
     - simples:  {"UC...": "PL...", ...}
-    - por tema: {"Tecnologia": {"playlist": "PL...", "channels": ["UC...", ...]}, ...}
+    - por tema: {"Tecnologia": {"playlist": "PL...", "channels": ["UC..."],
+                                "playlists": ["PL..."]}, ...}
 
     Falha cedo, com mensagem clara, em vez de deixar um JSON malformado ou um
     ID inválido estourar no meio da execução (gastando quota à toa).

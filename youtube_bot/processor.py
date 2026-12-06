@@ -6,6 +6,7 @@ Lógica de negócio do bot: filtragem de vídeos e orquestração do fluxo princ
 Responsabilidades:
   - is_recent          → regra de negócio: filtro por data de publicação
   - process_channel    → processa um canal e insere vídeos elegíveis
+  - process_source_playlist → idem para a playlist de um programa
   - find_misplaced     → acha vídeos de canais monitorados na playlist errada
   - relocate_misplaced → move esses vídeos para a playlist do tema do canal
   - run                → orquestra a execução e devolve um RunReport
@@ -32,7 +33,9 @@ from youtube_bot.youtube_api import (
     get_uploads_playlist_id,
     list_latest_uploads,
     list_playlist_entries,
+    list_recent_playlist_videos,
     remove_playlist_item,
+    video_published_at,
 )
 
 # Motivo de "skip" para vídeos já tratados em execuções anteriores
@@ -114,16 +117,66 @@ def is_recent(published_at_iso: str, now: datetime | None = None) -> bool:
     return now - published <= timedelta(days=config.MAX_VIDEO_AGE_DAYS)
 
 
-def _published_at(item: dict[str, Any]) -> str:
+def _process_items(
+    youtube: Any,
+    source_id: str,
+    playlist_id: str,
+    items: list[dict[str, Any]],
+    state: dict[str, Any],
+    liked_videos: set[str],
+    existing_playlist_videos: set[str],
+) -> ChannelResult:
     """
-    Data de publicação do vídeo.
+    Aplica os critérios de elegibilidade aos vídeos de uma fonte e insere os
+    elegíveis na playlist de destino.
 
-    Prefere contentDetails.videoPublishedAt (data real do vídeo); o
-    snippet.publishedAt é a data em que o item entrou na playlist.
+    Critérios (todos devem ser verdadeiros):
+    - Não foi processado anteriormente (state)
+    - Não está em nenhuma playlist monitorada
+    - Foi publicado há menos de MAX_VIDEO_AGE_DAYS dias
+    - Não foi curtido pelo usuário autenticado
+
+    Limita inserções a MAX_VIDEOS_PER_CHANNEL por execução (proteção de quota).
     """
-    return item.get("contentDetails", {}).get("videoPublishedAt") or item["snippet"][
-        "publishedAt"
-    ]
+    result = ChannelResult(channel_id=source_id, playlist_id=playlist_id)
+
+    for item in items:
+        video_id: str = item["snippet"]["resourceId"]["videoId"]
+
+        if is_processed(state, source_id, video_id):
+            result.skip(ALREADY_PROCESSED)
+            continue
+
+        skip_reason = None
+        if video_id in existing_playlist_videos:
+            skip_reason = "já em playlist"
+        elif not is_recent(video_published_at(item)):
+            skip_reason = "antigo"
+        elif video_id in liked_videos:
+            skip_reason = "curtido"
+
+        if skip_reason:
+            logger.info("[%s] Ignorado (%s): %s", source_id, skip_reason, video_id)
+            result.skip(skip_reason)
+            mark_processed(state, source_id, video_id)
+            continue
+
+        add_video_to_playlist(youtube, playlist_id, video_id)
+        logger.info("[%s] Adicionado em %s: %s", source_id, playlist_id, video_id)
+        mark_processed(state, source_id, video_id)
+        existing_playlist_videos.add(video_id)
+        result.added.append(video_id)
+
+        if len(result.added) >= config.MAX_VIDEOS_PER_CHANNEL:
+            break
+
+    logger.info(
+        "[%s] %d vídeo(s) adicionado(s), %d já processado(s)",
+        source_id,
+        len(result.added),
+        result.skipped.get(ALREADY_PROCESSED, 0),
+    )
+    return result
 
 
 def process_channel(
@@ -135,61 +188,46 @@ def process_channel(
     existing_playlist_videos: set[str],
 ) -> ChannelResult:
     """
-    Processa um canal: busca uploads recentes e adiciona os elegíveis à playlist.
-
-    Critérios de elegibilidade (todos devem ser verdadeiros):
-    - Não foi processado anteriormente (state)
-    - Não está em nenhuma playlist monitorada
-    - Foi publicado há menos de MAX_VIDEO_AGE_DAYS dias
-    - Não foi curtido pelo usuário autenticado
-
-    Limita inserções a MAX_VIDEOS_PER_CHANNEL por execução (proteção de quota).
+    Processa um canal: lê os uploads recentes e adiciona os elegíveis à playlist.
 
     Raises
     ------
     QuotaExceededError
-        Propagada para que o orquestrador interrompa TODOS os canais.
+        Propagada para que o orquestrador interrompa TODAS as fontes.
     """
-    result = ChannelResult(channel_id=channel_id, playlist_id=playlist_id)
     items = list_latest_uploads(youtube, get_uploads_playlist_id(channel_id))
-
-    for item in items:
-        video_id: str = item["snippet"]["resourceId"]["videoId"]
-
-        if is_processed(state, channel_id, video_id):
-            result.skip(ALREADY_PROCESSED)
-            continue
-
-        skip_reason = None
-        if video_id in existing_playlist_videos:
-            skip_reason = "já em playlist"
-        elif not is_recent(_published_at(item)):
-            skip_reason = "antigo"
-        elif video_id in liked_videos:
-            skip_reason = "curtido"
-
-        if skip_reason:
-            logger.info("[%s] Ignorado (%s): %s", channel_id, skip_reason, video_id)
-            result.skip(skip_reason)
-            mark_processed(state, channel_id, video_id)
-            continue
-
-        add_video_to_playlist(youtube, playlist_id, video_id)
-        logger.info("[%s] Adicionado em %s: %s", channel_id, playlist_id, video_id)
-        mark_processed(state, channel_id, video_id)
-        existing_playlist_videos.add(video_id)
-        result.added.append(video_id)
-
-        if len(result.added) >= config.MAX_VIDEOS_PER_CHANNEL:
-            break
-
-    logger.info(
-        "[%s] %d vídeo(s) adicionado(s), %d já processado(s)",
-        channel_id,
-        len(result.added),
-        result.skipped.get(ALREADY_PROCESSED, 0),
+    return _process_items(
+        youtube, channel_id, playlist_id, items, state, liked_videos, existing_playlist_videos
     )
-    return result
+
+
+def process_source_playlist(
+    youtube: Any,
+    source_playlist_id: str,
+    playlist_id: str,
+    state: dict[str, Any],
+    liked_videos: set[str],
+    existing_playlist_videos: set[str],
+) -> ChannelResult:
+    """
+    Processa a playlist de um programa (dentro de um canal que não é monitorado
+    por inteiro): lê os vídeos mais recentes dela e adiciona os elegíveis.
+
+    Raises
+    ------
+    QuotaExceededError
+        Propagada para que o orquestrador interrompa TODAS as fontes.
+    """
+    items = list_recent_playlist_videos(youtube, source_playlist_id)
+    return _process_items(
+        youtube,
+        source_playlist_id,
+        playlist_id,
+        items,
+        state,
+        liked_videos,
+        existing_playlist_videos,
+    )
 
 
 def find_misplaced(
@@ -269,9 +307,14 @@ def relocate_misplaced(
 # Orquestração
 # ============================================================
 
-def run(youtube: Any, channel_playlist_map: dict[str, str], state: dict[str, Any]) -> RunReport:
+def run(
+    youtube: Any,
+    channel_playlist_map: dict[str, str],
+    state: dict[str, Any],
+    playlist_sources: dict[str, str] | None = None,
+) -> RunReport:
     """
-    Executa o bot sobre todos os canais.
+    Executa o bot sobre todas as fontes: canais e playlists de programas.
 
     Um erro em um canal (canal removido, playlist sem permissão, 5xx após
     retries) é registrado e NÃO impede os demais. Falta de quota interrompe
@@ -289,11 +332,14 @@ def run(youtube: Any, channel_playlist_map: dict[str, str], state: dict[str, Any
     existing = {e.video_id for e in entries}
     logger.info("Vídeos já presentes nas playlists: %d", len(existing))
 
-    for channel_id, playlist_id in channel_playlist_map.items():
-        logger.info("Processando canal: %s → playlist: %s", channel_id, playlist_id)
+    sources = [(ch, pl, process_channel) for ch, pl in channel_playlist_map.items()]
+    sources += [(src, pl, process_source_playlist) for src, pl in (playlist_sources or {}).items()]
+
+    for channel_id, playlist_id, process in sources:
+        logger.info("Processando fonte: %s → playlist: %s", channel_id, playlist_id)
         try:
             report.channels.append(
-                process_channel(youtube, channel_id, playlist_id, state, liked_videos, existing)
+                process(youtube, channel_id, playlist_id, state, liked_videos, existing)
             )
         except QuotaExceededError:
             logger.warning("Quota da API esgotada — interrompendo a execução.")
@@ -357,7 +403,7 @@ def write_github_summary(
         f"- Canais com falha: **{len(report.failed)}**",
         f"- Quota esgotada: **{'sim' if report.quota_exceeded else 'não'}**",
         "",
-        "| Tema | Canal | Adicionados | Já processados | Ignorados | Erro |",
+        "| Tema | Fonte | Adicionados | Já processados | Ignorados | Erro |",
         "|---|---|---|---|---|---|",
     ]
     for c in report.channels:
@@ -395,10 +441,12 @@ def main() -> int:
 
     channel_cfg = config.load_channel_config()
     channel_playlist_map = channel_cfg.channel_playlist
+    playlist_sources = channel_cfg.playlist_sources
     logger.info(
-        "Canais configurados: %d em %d playlist(s)",
+        "Fontes configuradas: %d canal(is) e %d playlist(s) de programa em %d playlist(s)",
         len(channel_playlist_map),
-        len(set(channel_playlist_map.values())),
+        len(playlist_sources),
+        len(set(channel_playlist_map.values()) | set(playlist_sources.values())),
     )
 
     state = load_state()
@@ -406,7 +454,7 @@ def main() -> int:
     try:
         creds = load_creds(state)
         youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
-        report = run(youtube, channel_playlist_map, state)
+        report = run(youtube, channel_playlist_map, state, playlist_sources)
     finally:
         _record_run(state, report)
         save_state(state)

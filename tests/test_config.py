@@ -164,3 +164,61 @@ class TestSpecialPlaylists:
         )
         with pytest.raises(ValueError, match="Assistir mais tarde"):
             load_channel_config()
+
+
+class TestPlaylistSources:
+    SRC = "PL" + "s" * 32
+    SRC2 = "PL" + "t" * 32
+
+    def _set(self, monkeypatch, data):
+        monkeypatch.setenv("YT_CHANNEL_PLAYLIST_MAP", json.dumps(data))
+
+    def test_channels_and_playlists(self, monkeypatch):
+        self._set(
+            monkeypatch,
+            {"Política": {"playlist": PL, "channels": [CH], "playlists": [self.SRC]}},
+        )
+        cfg = load_channel_config()
+        assert cfg.channel_playlist == {CH: PL}
+        assert cfg.playlist_sources == {self.SRC: PL}
+
+    def test_only_playlists_is_valid(self, monkeypatch):
+        self._set(monkeypatch, {"Programas": {"playlist": PL, "playlists": [self.SRC]}})
+        cfg = load_channel_config()
+        assert cfg.channel_playlist == {}
+        assert cfg.playlist_sources == {self.SRC: PL}
+
+    def test_requires_channels_or_playlists(self, monkeypatch):
+        self._set(monkeypatch, {"Vazio": {"playlist": PL, "channels": [], "playlists": []}})
+        with pytest.raises(ValueError, match="ao menos um item"):
+            load_channel_config()
+
+    def test_rejects_source_in_two_themes(self, monkeypatch):
+        self._set(
+            monkeypatch,
+            {
+                "A": {"playlist": PL, "playlists": [self.SRC]},
+                "B": {"playlist": PL2, "playlists": [self.SRC]},
+            },
+        )
+        with pytest.raises(ValueError, match="mais de um tema"):
+            load_channel_config()
+
+    def test_rejects_target_used_as_source(self, monkeypatch):
+        self._set(
+            monkeypatch,
+            {
+                "A": {"playlist": PL, "channels": [CH]},
+                "B": {"playlist": PL2, "playlists": [PL]},
+            },
+        )
+        with pytest.raises(ValueError, match="destino de um tema e origem"):
+            load_channel_config()
+
+    def test_rejects_invalid_source_and_non_list(self, monkeypatch):
+        self._set(monkeypatch, {"A": {"playlist": PL, "playlists": ["WL"]}})
+        with pytest.raises(ValueError, match="playlist de origem"):
+            load_channel_config()
+        self._set(monkeypatch, {"A": {"playlist": PL, "playlists": self.SRC}})
+        with pytest.raises(ValueError, match="devem ser listas"):
+            load_channel_config()
