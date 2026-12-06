@@ -12,12 +12,14 @@ import pytest
 from googleapiclient.errors import HttpError
 
 from youtube_bot.youtube_api import (
+    PlaylistEntry,
     QuotaExceededError,
     add_video_to_playlist,
-    get_all_playlist_video_ids,
     get_liked_videos,
     get_uploads_playlist_id,
     is_quota_error,
+    list_playlist_entries,
+    remove_playlist_item,
 )
 
 
@@ -57,14 +59,43 @@ class TestUploadsPlaylistId:
             get_uploads_playlist_id("@handle")
 
 
-class TestPagination:
-    def test_collects_all_pages(self):
+def playlist_item(item_id: str, video_id: str, owner: str | None) -> dict:
+    snippet: dict = {"resourceId": {"videoId": video_id}}
+    if owner:
+        snippet["videoOwnerChannelId"] = owner
+    return {"id": item_id, "snippet": snippet}
+
+
+class TestListPlaylistEntries:
+    def test_collects_all_pages_with_owner(self):
         yt = MagicMock()
         yt.playlistItems().list().execute.side_effect = [
-            {"items": [{"contentDetails": {"videoId": "a"}}], "nextPageToken": "p2"},
-            {"items": [{"contentDetails": {"videoId": "b"}}]},
+            {"items": [playlist_item("i1", "a", "UC1")], "nextPageToken": "p2"},
+            {"items": [playlist_item("i2", "b", None)]},
         ]
-        assert get_all_playlist_video_ids(yt, {"PL1"}) == {"a", "b"}
+        assert list_playlist_entries(yt, {"PL1"}) == [
+            PlaylistEntry("PL1", "i1", "a", "UC1"),
+            PlaylistEntry("PL1", "i2", "b", None),
+        ]
+
+    def test_uses_snippet_part(self):
+        yt = MagicMock()
+        yt.playlistItems().list().execute.return_value = {"items": []}
+        list_playlist_entries(yt, {"PL1"})
+        assert yt.playlistItems().list.call_args.kwargs["part"] == "snippet"
+
+
+class TestRemovePlaylistItem:
+    def test_deletes_by_item_id(self):
+        yt = MagicMock()
+        remove_playlist_item(yt, "item123")
+        yt.playlistItems().delete.assert_called_with(id="item123")
+
+    def test_converts_quota_error(self):
+        yt = MagicMock()
+        yt.playlistItems().delete().execute.side_effect = http_error(403, "quotaExceeded")
+        with pytest.raises(QuotaExceededError):
+            remove_playlist_item(yt, "item123")
 
 
 class TestLikedVideosCache:

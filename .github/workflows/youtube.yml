@@ -55,6 +55,7 @@ jobs:
           MAX_VIDEOS_PER_CHANNEL: ${{ vars.MAX_VIDEOS_PER_CHANNEL }}
           MAX_VIDEO_AGE_DAYS: ${{ vars.MAX_VIDEO_AGE_DAYS }}
           LIKED_CACHE_TTL_HOURS: ${{ vars.LIKED_CACHE_TTL_HOURS }}
+          MAX_RELOCATIONS_PER_RUN: ${{ vars.MAX_RELOCATIONS_PER_RUN }}
         run: python watcher.py
 
       # Salva o state mesmo se algum canal falhar

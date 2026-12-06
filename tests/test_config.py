@@ -50,6 +50,10 @@ class TestIntEnv:
         monkeypatch.setenv("N", "3")
         assert _int_env("N", 7) == 3
 
+    def test_allows_zero_when_minimum_is_zero(self, monkeypatch):
+        monkeypatch.setenv("N", "0")
+        assert _int_env("N", 7, minimum=0) == 0
+
     @pytest.mark.parametrize("value", ["abc", "0", "-1"])
     def test_rejects_invalid(self, monkeypatch, value):
         monkeypatch.setenv("N", value)

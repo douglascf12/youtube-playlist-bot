@@ -6,11 +6,14 @@ Todas as operações de I/O com a YouTube Data API v3.
 Custo de quota (unidades) por chamada:
   - playlistItems.list / videos.list → 1
   - playlistItems.insert             → 50
+  - playlistItems.delete             → 50
 Quota padrão do projeto: 10.000 unidades/dia.
 """
 
 import json
 import logging
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -28,6 +31,16 @@ _QUOTA_REASONS = frozenset(
 
 class QuotaExceededError(Exception):
     """A quota da YouTube Data API acabou; a execução deve parar."""
+
+
+@dataclass(frozen=True)
+class PlaylistEntry:
+    """Um vídeo dentro de uma playlist monitorada."""
+
+    playlist_id: str
+    item_id: str  # ID do playlistItem (necessário para removê-lo)
+    video_id: str
+    owner_channel_id: str | None  # canal dono do vídeo (None se privado/removido)
 
 
 def is_quota_error(err: HttpError) -> bool:
@@ -95,16 +108,15 @@ def list_latest_uploads(
     return resp.get("items", [])
 
 
-def _paginate_ids(make_request: Any, extract_id: Any) -> set[str]:
-    """Percorre todas as páginas de um endpoint de listagem e coleta IDs."""
-    ids: set[str] = set()
+def _paginate(make_request: Callable[[str | None], Any]) -> Iterator[dict[str, Any]]:
+    """Percorre todas as páginas de um endpoint de listagem, item a item."""
     page_token: str | None = None
     while True:
         resp = _execute(make_request(page_token))
-        ids.update(extract_id(item) for item in resp.get("items", []))
+        yield from resp.get("items", [])
         page_token = resp.get("nextPageToken")
         if not page_token:
-            return ids
+            return
 
 
 def get_liked_videos(youtube: Any, state: dict[str, Any]) -> set[str]:
@@ -132,12 +144,14 @@ def get_liked_videos(youtube: Any, state: dict[str, Any]) -> set[str]:
             return set(cached_ids)
 
     logger.info("Buscando liked videos da API do YouTube...")
-    liked = _paginate_ids(
-        lambda token: youtube.videos().list(
-            part="id", myRating="like", maxResults=50, pageToken=token
-        ),
-        lambda item: item["id"],
-    )
+    liked = {
+        item["id"]
+        for item in _paginate(
+            lambda token: youtube.videos().list(
+                part="id", myRating="like", maxResults=50, pageToken=token
+            )
+        )
+    }
 
     state["_liked_videos_cache"] = {
         "ids": sorted(liked),
@@ -147,17 +161,30 @@ def get_liked_videos(youtube: Any, state: dict[str, Any]) -> set[str]:
     return liked
 
 
-def get_all_playlist_video_ids(youtube: Any, playlist_ids: set[str]) -> set[str]:
-    """Retorna todos os video_ids já presentes nas playlists monitoradas."""
-    all_videos: set[str] = set()
-    for playlist_id in playlist_ids:
-        all_videos |= _paginate_ids(
+def list_playlist_entries(youtube: Any, playlist_ids: set[str]) -> list[PlaylistEntry]:
+    """
+    Lista todos os vídeos das playlists monitoradas, com o canal dono de cada um.
+
+    Usa part="snippet" (mesmo custo de "contentDetails": 1 unidade por página),
+    que traz o ID do item, o vídeo e o videoOwnerChannelId.
+    """
+    entries: list[PlaylistEntry] = []
+    for playlist_id in sorted(playlist_ids):
+        for item in _paginate(
             lambda token, pid=playlist_id: youtube.playlistItems().list(
-                part="contentDetails", playlistId=pid, maxResults=50, pageToken=token
-            ),
-            lambda item: item["contentDetails"]["videoId"],
-        )
-    return all_videos
+                part="snippet", playlistId=pid, maxResults=50, pageToken=token
+            )
+        ):
+            snippet = item["snippet"]
+            entries.append(
+                PlaylistEntry(
+                    playlist_id=playlist_id,
+                    item_id=item["id"],
+                    video_id=snippet["resourceId"]["videoId"],
+                    owner_channel_id=snippet.get("videoOwnerChannelId"),
+                )
+            )
+    return entries
 
 
 # ============================================================
@@ -177,3 +204,8 @@ def add_video_to_playlist(youtube: Any, playlist_id: str, video_id: str) -> None
             },
         )
     )
+
+
+def remove_playlist_item(youtube: Any, item_id: str) -> None:
+    """Remove um item de uma playlist (custa 50 unidades de quota)."""
+    _execute(youtube.playlistItems().delete(id=item_id))

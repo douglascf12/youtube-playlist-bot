@@ -8,8 +8,9 @@ Bot em Python que monitora canais do YouTube e adiciona automaticamente os víde
 2. Para cada canal, busca os uploads mais recentes
 3. Filtra vídeos já processados, muito antigos, já presentes na playlist, ou curtidos pelo usuário
 4. Insere os elegíveis na playlist correspondente
-5. Persiste o estado entre execuções via `state.json` (cache do GitHub Actions, regravado a cada execução)
-6. Publica um resumo da execução na aba **Summary** do run no GitHub Actions
+5. Move para a playlist certa os vídeos de canais monitorados que estão na playlist de outro tema (ex.: depois de mudar um canal de tema)
+6. Persiste o estado entre execuções via `state.json` (cache do GitHub Actions, regravado a cada execução)
+7. Publica um resumo da execução na aba **Summary** do run no GitHub Actions
 
 Erros são isolados por canal: um canal com problema não impede os outros (o run termina em vermelho para você ser notificado). Se a quota da API acabar, o bot para de forma limpa e retoma na próxima execução.
 
@@ -135,10 +136,11 @@ Todos têm valor padrão e podem ser alterados **sem mexer no código**, criando
 | `MAX_VIDEOS_PER_CHANNEL` | `2` | Máximo de vídeos inseridos por canal por execução |
 | `MAX_VIDEO_AGE_DAYS` | `150` | Ignora vídeos publicados há mais de N dias |
 | `LIKED_CACHE_TTL_HOURS` | `6` | Tempo de vida do cache de vídeos curtidos |
+| `MAX_RELOCATIONS_PER_RUN` | `5` | Máximo de vídeos movidos da playlist errada para a certa por execução (`0` desliga) |
 
 ## Quota da API
 
-A quota padrão é de 10.000 unidades/dia. Cada inserção custa 50 unidades e cada leitura, 1. Com 8 execuções por dia, o limite prático é de ~190 inserções/dia — folgado para algumas dezenas de canais com `MAX_VIDEOS_PER_CHANNEL=2`.
+A quota padrão é de 10.000 unidades/dia. Cada inserção ou remoção custa 50 unidades e cada leitura, 1. Mover um vídeo de playlist custa até 100 (inserção + remoção), por isso a realocação roda depois dos vídeos novos e é limitada por `MAX_RELOCATIONS_PER_RUN`; o que sobrar aparece como "pendentes" no resumo e continua nas próximas execuções. Com 8 execuções por dia, o limite prático é de ~190 inserções/dia — folgado para algumas dezenas de canais com `MAX_VIDEOS_PER_CHANNEL=2`.
 
 ## Agendamento
 

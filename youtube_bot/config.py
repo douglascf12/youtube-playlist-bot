@@ -15,8 +15,8 @@ from typing import Any
 SCOPES: list[str] = ["https://www.googleapis.com/auth/youtube"]
 
 
-def _int_env(name: str, default: int) -> int:
-    """Lê um inteiro positivo de env var, caindo no default se ausente."""
+def _int_env(name: str, default: int, minimum: int = 1) -> int:
+    """Lê um inteiro (>= minimum) de env var, caindo no default se ausente."""
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -24,8 +24,8 @@ def _int_env(name: str, default: int) -> int:
         value = int(raw)
     except ValueError as exc:
         raise ValueError(f"'{name}' deve ser um inteiro, recebido: {raw!r}") from exc
-    if value <= 0:
-        raise ValueError(f"'{name}' deve ser maior que zero, recebido: {value}")
+    if value < minimum:
+        raise ValueError(f"'{name}' deve ser no mínimo {minimum}, recebido: {value}")
     return value
 
 
@@ -46,6 +46,10 @@ UPLOADS_LOOKBACK: int = _int_env("UPLOADS_LOOKBACK", 10)
 
 # Máximo de IDs processados guardados por canal no state
 MAX_PROCESSED_PER_CHANNEL: int = _int_env("MAX_PROCESSED_PER_CHANNEL", 300)
+
+# Máximo de vídeos movidos de playlist errada para a certa por execução.
+# Cada movimentação custa até 100 unidades de quota (insert + delete). 0 desliga.
+MAX_RELOCATIONS_PER_RUN: int = _int_env("MAX_RELOCATIONS_PER_RUN", 5, minimum=0)
 
 # Tentativas automáticas do googleapiclient em erros 5xx/429 (backoff exponencial)
 API_NUM_RETRIES: int = _int_env("API_NUM_RETRIES", 3)

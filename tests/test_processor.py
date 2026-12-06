@@ -15,6 +15,7 @@ Cobertura:
     - 403 de quota        → QuotaExceededError
     - 403 sem quota / 500 → propaga HttpError
   - run: isolamento de falhas por canal e parada total por quota
+  - find_misplaced / relocate_misplaced: vídeos na playlist de outro tema
 """
 
 import json
@@ -24,9 +25,21 @@ from unittest.mock import MagicMock, patch
 import pytest
 from googleapiclient.errors import HttpError
 
-from youtube_bot.processor import is_recent, process_channel, run
+from youtube_bot.processor import (
+    ALREADY_PROCESSED,
+    ChannelResult,
+    Relocation,
+    RelocationReport,
+    RunReport,
+    find_misplaced,
+    is_recent,
+    main,
+    process_channel,
+    relocate_misplaced,
+    run,
+)
 from youtube_bot.state import is_processed
-from youtube_bot.youtube_api import QuotaExceededError
+from youtube_bot.youtube_api import PlaylistEntry, QuotaExceededError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -293,7 +306,7 @@ class TestRun:
     def _patch_reads(self, monkeypatch):
         monkeypatch.setattr("youtube_bot.processor.get_liked_videos", lambda yt, st: set())
         monkeypatch.setattr(
-            "youtube_bot.processor.get_all_playlist_video_ids", lambda yt, ids: set()
+            "youtube_bot.processor.list_playlist_entries", lambda yt, ids: []
         )
 
     def test_error_in_one_channel_does_not_stop_others(self, monkeypatch):
@@ -393,6 +406,28 @@ class TestMain:
             main()
         assert (tmp_path / "state.json").exists()
 
+    def test_summary_shows_processed_and_relocations(self, env, monkeypatch):
+        _, summary = env
+        report = RunReport(
+            channels=[ChannelResult(CH_A, "PL", skipped={ALREADY_PROCESSED: 4})],
+            relocation=RelocationReport(
+                moved=[Relocation("v9", CH_A, "PL_old", "PL_new")], pending=7
+            ),
+        )
+        self._fake_run(monkeypatch, lambda: report)
+
+        assert main() == 0
+        text = summary.read_text()
+        assert "Vídeos já processados (sem ação): **4**" in text
+        assert "realocados para a playlist certa: **1** (pendentes: 7)" in text
+        assert "| `v9` |" in text
+
+    def test_relocation_error_returns_one(self, env, monkeypatch):
+        self._fake_run(
+            monkeypatch, lambda: RunReport(relocation=RelocationReport(errors=["v1: 404"]))
+        )
+        assert main() == 1
+
     def test_summary_shows_theme(self, env, monkeypatch):
         from youtube_bot.processor import ChannelResult, RunReport, main
 
@@ -409,3 +444,154 @@ class TestMain:
 
         assert main() == 0
         assert "| Tecnologia |" in summary.read_text()
+
+
+# ---------------------------------------------------------------------------
+# Contagem de "já processados"
+# ---------------------------------------------------------------------------
+
+class TestAlreadyProcessedCount:
+    def test_counts_already_processed(self, youtube_mock):
+        youtube_mock.playlistItems().list().execute.return_value = {
+            "items": [make_playlist_item("v1", 1), make_playlist_item("v2", 1)]
+        }
+        state = {CHANNEL: {"processed": ["v1", "v2"]}}
+        result = process_channel(youtube_mock, CHANNEL, PLAYLIST, state, set(), set())
+        assert result.skipped == {ALREADY_PROCESSED: 2}
+        assert result.added == []
+
+    def test_report_total(self):
+        report = RunReport(
+            channels=[
+                ChannelResult(CH_A, "PL1", skipped={ALREADY_PROCESSED: 3}),
+                ChannelResult(CH_B, "PL2", skipped={ALREADY_PROCESSED: 2, "antigo": 1}),
+            ]
+        )
+        assert report.total_already_processed == 5
+
+
+# ---------------------------------------------------------------------------
+# Realocação de vídeos em playlist errada
+# ---------------------------------------------------------------------------
+
+PL_NEWS = "PL" + "n" * 16
+PL_HIST = "PL" + "h" * 16
+
+
+def entry(video: str, playlist: str, owner: str | None, item: str | None = None):
+    return PlaylistEntry(playlist, item or f"item_{video}_{playlist}", video, owner)
+
+
+class TestFindMisplaced:
+    MAP = {CH_A: PL_NEWS, CH_B: PL_HIST}
+
+    def test_detects_video_in_other_theme_playlist(self):
+        e = entry("v1", PL_NEWS, CH_B)
+        assert find_misplaced([e], self.MAP) == [(e, PL_HIST)]
+
+    def test_ignores_correctly_placed_video(self):
+        assert find_misplaced([entry("v1", PL_HIST, CH_B)], self.MAP) == []
+
+    def test_ignores_unmonitored_channel_and_unknown_owner(self):
+        entries = [entry("v1", PL_NEWS, "UC_manual"), entry("v2", PL_NEWS, None)]
+        assert find_misplaced(entries, self.MAP) == []
+
+
+class TestRelocateMisplaced:
+    def _relocate(self, yt, entries, limit=10):
+        result = RelocationReport()
+        misplaced = find_misplaced(entries, {CH_A: PL_NEWS, CH_B: PL_HIST})
+        relocate_misplaced(yt, misplaced, entries, result, limit)
+        return result
+
+    def test_inserts_in_target_and_removes_from_wrong(self):
+        yt = MagicMock()
+        e = entry("v1", PL_NEWS, CH_B, item="itemX")
+        result = self._relocate(yt, [e])
+
+        body = yt.playlistItems().insert.call_args.kwargs["body"]
+        assert body["snippet"]["playlistId"] == PL_HIST
+        assert body["snippet"]["resourceId"]["videoId"] == "v1"
+        yt.playlistItems().delete.assert_called_with(id="itemX")
+        assert [(m.video_id, m.from_playlist, m.to_playlist) for m in result.moved] == [
+            ("v1", PL_NEWS, PL_HIST)
+        ]
+
+    def test_only_removes_when_already_in_target(self):
+        yt = MagicMock()
+        entries = [entry("v1", PL_NEWS, CH_B, item="wrong"), entry("v1", PL_HIST, CH_B)]
+        result = self._relocate(yt, entries)
+
+        yt.playlistItems().insert.assert_not_called()
+        yt.playlistItems().delete.assert_called_with(id="wrong")
+        assert len(result.moved) == 1
+
+    def test_respects_limit_and_reports_pending(self):
+        yt = MagicMock()
+        entries = [entry(f"v{i}", PL_NEWS, CH_B) for i in range(5)]
+        result = self._relocate(yt, entries, limit=2)
+        assert len(result.moved) == 2
+        assert result.pending == 3
+
+    def test_limit_zero_disables(self):
+        yt = MagicMock()
+        result = self._relocate(yt, [entry("v1", PL_NEWS, CH_B)], limit=0)
+        yt.playlistItems().insert.assert_not_called()
+        assert result.moved == [] and result.pending == 1
+
+    def test_http_error_is_recorded_and_continues(self):
+        yt = MagicMock()
+        yt.playlistItems().delete().execute.side_effect = [make_http_error(404), None]
+        entries = [entry("v1", PL_NEWS, CH_B), entry("v2", PL_NEWS, CH_B)]
+        result = self._relocate(yt, entries)
+        assert [m.video_id for m in result.moved] == ["v2"]
+        assert len(result.errors) == 1 and "v1" in result.errors[0]
+
+    def test_quota_error_propagates_and_keeps_progress(self):
+        yt = MagicMock()
+        yt.playlistItems().delete().execute.side_effect = [
+            None,
+            make_http_error(403, "quotaExceeded"),
+        ]
+        entries = [entry(f"v{i}", PL_NEWS, CH_B) for i in range(3)]
+        result = RelocationReport()
+        misplaced = find_misplaced(entries, {CH_B: PL_HIST})
+        with pytest.raises(QuotaExceededError):
+            relocate_misplaced(yt, misplaced, entries, result, 10)
+        assert [m.video_id for m in result.moved] == ["v0"]
+        assert result.pending == 2
+
+
+class TestRunRelocation:
+    def _setup(self, monkeypatch, entries):
+        monkeypatch.setattr("youtube_bot.processor.get_liked_videos", lambda yt, st: set())
+        monkeypatch.setattr("youtube_bot.processor.list_playlist_entries", lambda yt, ids: entries)
+        monkeypatch.setattr(
+            "youtube_bot.processor.process_channel", lambda yt, ch, pl, *a: ChannelResult(ch, pl)
+        )
+
+    def test_run_relocates_after_channels(self, monkeypatch):
+        self._setup(monkeypatch, [entry("v1", PL_NEWS, CH_B)])
+        yt = MagicMock()
+        report = run(yt, {CH_A: PL_NEWS, CH_B: PL_HIST}, {})
+        assert [m.video_id for m in report.relocation.moved] == ["v1"]
+
+    def test_run_skips_relocation_when_quota_already_exceeded(self, monkeypatch):
+        self._setup(monkeypatch, [entry("v1", PL_NEWS, CH_B)])
+
+        def quota(*_):
+            raise QuotaExceededError("q")
+
+        monkeypatch.setattr("youtube_bot.processor.process_channel", quota)
+        yt = MagicMock()
+        report = run(yt, {CH_A: PL_NEWS, CH_B: PL_HIST}, {})
+        assert report.quota_exceeded
+        yt.playlistItems().delete.assert_not_called()
+
+    def test_quota_during_relocation_sets_flag(self, monkeypatch):
+        self._setup(monkeypatch, [entry("v1", PL_NEWS, CH_B)])
+        yt = MagicMock()
+        yt.playlistItems().delete().execute.side_effect = make_http_error(403, "quotaExceeded")
+        report = run(yt, {CH_A: PL_NEWS, CH_B: PL_HIST}, {})
+        assert report.quota_exceeded
+        assert report.relocation.pending == 1

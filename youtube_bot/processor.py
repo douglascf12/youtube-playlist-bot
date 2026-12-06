@@ -6,6 +6,8 @@ Lógica de negócio do bot: filtragem de vídeos e orquestração do fluxo princ
 Responsabilidades:
   - is_recent          → regra de negócio: filtro por data de publicação
   - process_channel    → processa um canal e insere vídeos elegíveis
+  - find_misplaced     → acha vídeos de canais monitorados na playlist errada
+  - relocate_misplaced → move esses vídeos para a playlist do tema do canal
   - run                → orquestra a execução e devolve um RunReport
   - main               → entrypoint: executa, persiste state e define exit code
 """
@@ -17,18 +19,24 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 from youtube_bot import config
 from youtube_bot.auth import load_creds
 from youtube_bot.state import is_processed, load_state, mark_processed, save_state
 from youtube_bot.youtube_api import (
+    PlaylistEntry,
     QuotaExceededError,
     add_video_to_playlist,
-    get_all_playlist_video_ids,
     get_liked_videos,
     get_uploads_playlist_id,
     list_latest_uploads,
+    list_playlist_entries,
+    remove_playlist_item,
 )
+
+# Motivo de "skip" para vídeos já tratados em execuções anteriores
+ALREADY_PROCESSED = "já processado"
 
 logger = logging.getLogger(__name__)
 
@@ -51,16 +59,44 @@ class ChannelResult:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
 
 
+@dataclass(frozen=True)
+class Relocation:
+    """Um vídeo movido da playlist errada para a do tema do seu canal."""
+
+    video_id: str
+    channel_id: str
+    from_playlist: str
+    to_playlist: str
+
+
+@dataclass
+class RelocationReport:
+    """Resultado da realocação de vídeos em playlists erradas."""
+
+    moved: list[Relocation] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    pending: int = 0  # ficaram para as próximas execuções (limite por execução)
+
+
 @dataclass
 class RunReport:
     """Resumo de uma execução completa do bot."""
 
     channels: list[ChannelResult] = field(default_factory=list)
+    relocation: RelocationReport = field(default_factory=RelocationReport)
     quota_exceeded: bool = False
 
     @property
     def total_added(self) -> int:
         return sum(len(c.added) for c in self.channels)
+
+    @property
+    def total_already_processed(self) -> int:
+        return sum(c.skipped.get(ALREADY_PROCESSED, 0) for c in self.channels)
+
+    @property
+    def has_errors(self) -> bool:
+        return bool(self.failed or self.relocation.errors)
 
     @property
     def failed(self) -> list[ChannelResult]:
@@ -121,6 +157,7 @@ def process_channel(
         video_id: str = item["snippet"]["resourceId"]["videoId"]
 
         if is_processed(state, channel_id, video_id):
+            result.skip(ALREADY_PROCESSED)
             continue
 
         skip_reason = None
@@ -146,8 +183,86 @@ def process_channel(
         if len(result.added) >= config.MAX_VIDEOS_PER_CHANNEL:
             break
 
-    logger.info("[%s] %d vídeo(s) adicionado(s)", channel_id, len(result.added))
+    logger.info(
+        "[%s] %d vídeo(s) adicionado(s), %d já processado(s)",
+        channel_id,
+        len(result.added),
+        result.skipped.get(ALREADY_PROCESSED, 0),
+    )
     return result
+
+
+def find_misplaced(
+    entries: list[PlaylistEntry], channel_playlist_map: dict[str, str]
+) -> list[tuple[PlaylistEntry, str]]:
+    """
+    Retorna os vídeos de canais monitorados que estão numa playlist monitorada
+    diferente da playlist do tema do canal, junto com a playlist correta.
+
+    Vídeos de canais não monitorados (adicionados à mão) e vídeos sem dono
+    conhecido (privados/removidos) são ignorados.
+    """
+    misplaced: list[tuple[PlaylistEntry, str]] = []
+    for entry in entries:
+        target = channel_playlist_map.get(entry.owner_channel_id or "")
+        if target and target != entry.playlist_id:
+            misplaced.append((entry, target))
+    return misplaced
+
+
+def relocate_misplaced(
+    youtube: Any,
+    misplaced: list[tuple[PlaylistEntry, str]],
+    entries: list[PlaylistEntry],
+    result: RelocationReport,
+    limit: int,
+) -> None:
+    """
+    Move até `limit` vídeos para a playlist correta: insere na playlist do tema
+    (se ainda não estiver lá) e remove da playlist errada.
+
+    Preenche `result` à medida que avança, para que uma QuotaExceededError
+    no meio do caminho não perca o registro do que já foi movido.
+
+    Raises
+    ------
+    QuotaExceededError
+        Propagada para que o orquestrador interrompa a execução.
+    """
+    in_playlist = {(e.video_id, e.playlist_id) for e in entries}
+
+    for index, (entry, target) in enumerate(misplaced):
+        if index >= limit:
+            result.pending = len(misplaced) - index
+            break
+        try:
+            if (entry.video_id, target) not in in_playlist:
+                add_video_to_playlist(youtube, target, entry.video_id)
+                in_playlist.add((entry.video_id, target))
+            remove_playlist_item(youtube, entry.item_id)
+        except QuotaExceededError:
+            result.pending = len(misplaced) - index
+            raise
+        except HttpError as exc:
+            logger.warning("Falha ao realocar %s: %s", entry.video_id, exc)
+            result.errors.append(f"{entry.video_id}: HttpError {exc.status_code}")
+            continue
+
+        result.moved.append(
+            Relocation(
+                video_id=entry.video_id,
+                channel_id=entry.owner_channel_id or "",
+                from_playlist=entry.playlist_id,
+                to_playlist=target,
+            )
+        )
+        logger.info(
+            "[%s] Realocado %s: %s → %s",
+            entry.owner_channel_id,
+            entry.video_id,
+            entry.playlist_id,
+            target,
+        )
 
 
 # ============================================================
@@ -166,11 +281,12 @@ def run(youtube: Any, channel_playlist_map: dict[str, str], state: dict[str, Any
 
     try:
         liked_videos = get_liked_videos(youtube, state)
-        existing = get_all_playlist_video_ids(youtube, set(channel_playlist_map.values()))
+        entries = list_playlist_entries(youtube, set(channel_playlist_map.values()))
     except QuotaExceededError:
         logger.warning("Quota da API esgotada antes de processar os canais.")
         report.quota_exceeded = True
         return report
+    existing = {e.video_id for e in entries}
     logger.info("Vídeos já presentes nas playlists: %d", len(existing))
 
     for channel_id, playlist_id in channel_playlist_map.items():
@@ -189,6 +305,22 @@ def run(youtube: Any, channel_playlist_map: dict[str, str], state: dict[str, Any
                 ChannelResult(channel_id, playlist_id, error=f"{type(exc).__name__}: {exc}")
             )
 
+    if report.quota_exceeded:
+        return report
+
+    # Depois dos vídeos novos (prioridade), usa o que sobra de quota para
+    # corrigir vídeos que estão na playlist de outro tema.
+    misplaced = find_misplaced(entries, channel_playlist_map)
+    if misplaced:
+        logger.info("Vídeos em playlist errada: %d", len(misplaced))
+    try:
+        relocate_misplaced(
+            youtube, misplaced, entries, report.relocation, config.MAX_RELOCATIONS_PER_RUN
+        )
+    except QuotaExceededError:
+        logger.warning("Quota da API esgotada durante a realocação.")
+        report.quota_exceeded = True
+
     return report
 
 
@@ -197,6 +329,9 @@ def _record_run(state: dict[str, Any], report: RunReport) -> None:
     state["_last_run"] = {
         "finished_at": datetime.now(timezone.utc).isoformat(),
         "added": report.total_added,
+        "already_processed": report.total_already_processed,
+        "relocated": len(report.relocation.moved),
+        "relocation_pending": report.relocation.pending,
         "failed_channels": [c.channel_id for c in report.failed],
         "quota_exceeded": report.quota_exceeded,
     }
@@ -210,23 +345,41 @@ def write_github_summary(
     if not summary_path:
         return
 
+    themes = playlist_theme or {}
+    reloc = report.relocation
     lines = [
         "## youtube-playlist-bot",
         "",
         f"- Vídeos adicionados: **{report.total_added}**",
+        f"- Vídeos já processados (sem ação): **{report.total_already_processed}**",
+        f"- Vídeos realocados para a playlist certa: **{len(reloc.moved)}**"
+        + (f" (pendentes: {reloc.pending})" if reloc.pending else ""),
         f"- Canais com falha: **{len(report.failed)}**",
         f"- Quota esgotada: **{'sim' if report.quota_exceeded else 'não'}**",
         "",
-        "| Tema | Canal | Adicionados | Ignorados | Erro |",
-        "|---|---|---|---|---|",
+        "| Tema | Canal | Adicionados | Já processados | Ignorados | Erro |",
+        "|---|---|---|---|---|---|",
     ]
-    themes = playlist_theme or {}
     for c in report.channels:
-        skipped = ", ".join(f"{k}: {v}" for k, v in c.skipped.items()) or "-"
+        processed = c.skipped.get(ALREADY_PROCESSED, 0)
+        skipped = (
+            ", ".join(f"{k}: {v}" for k, v in c.skipped.items() if k != ALREADY_PROCESSED)
+            or "-"
+        )
         theme = themes.get(c.playlist_id, "-")
         lines.append(
-            f"| {theme} | `{c.channel_id}` | {len(c.added)} | {skipped} | {c.error or '-'} |"
+            f"| {theme} | `{c.channel_id}` | {len(c.added)} | {processed} | {skipped} "
+            f"| {c.error or '-'} |"
         )
+
+    if reloc.moved or reloc.errors:
+        lines += ["", "### Realocações", "", "| Vídeo | De | Para |", "|---|---|---|"]
+        for m in reloc.moved:
+            src = themes.get(m.from_playlist, f"`{m.from_playlist}`")
+            dst = themes.get(m.to_playlist, f"`{m.to_playlist}`")
+            lines.append(f"| `{m.video_id}` | {src} | {dst} |")
+        for err in reloc.errors:
+            lines.append(f"| ❌ {err} | | |")
 
     with open(summary_path, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -235,7 +388,8 @@ def write_github_summary(
 def main() -> int:
     """
     Entrypoint principal do bot. Retorna o exit code do processo:
-    0 = sucesso (inclusive quota esgotada, que é esperado), 1 = algum canal falhou.
+    0 = sucesso (inclusive quota esgotada, que é esperado),
+    1 = algum canal ou alguma realocação falhou.
     """
     logger.info("Iniciando youtube-playlist-bot")
 
@@ -260,9 +414,13 @@ def main() -> int:
 
     write_github_summary(report, channel_cfg.playlist_theme)
     logger.info(
-        "Execução concluída: %d adicionado(s), %d canal(is) com falha%s.",
+        "Execução concluída: %d adicionado(s), %d já processado(s), %d realocado(s) "
+        "(%d pendente(s)), %d canal(is) com falha%s.",
         report.total_added,
+        report.total_already_processed,
+        len(report.relocation.moved),
+        report.relocation.pending,
         len(report.failed),
         ", quota esgotada" if report.quota_exceeded else "",
     )
-    return 1 if report.failed else 0
+    return 1 if report.has_errors else 0
