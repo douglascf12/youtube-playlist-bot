@@ -22,13 +22,30 @@ Acesse `Settings → Secrets and variables → Actions` e crie:
 | Secret | Descrição |
 |--------|-----------|
 | `GOOGLE_TOKEN_JSON` | Credenciais OAuth2 serializadas em JSON (veja abaixo como gerar) |
-| `YT_CHANNEL_PLAYLIST_MAP` | JSON mapeando channel_id → playlist_id |
+| `YT_CHANNEL_PLAYLIST_MAP` | JSON mapeando canais → playlists (formato simples ou por tema) |
 
-**Exemplo de `YT_CHANNEL_PLAYLIST_MAP`:**
+**`YT_CHANNEL_PLAYLIST_MAP` — formato por tema (recomendado):**
+```json
+{
+  "Tecnologia": {
+    "playlist": "PLyyyyyyyyyyyyyyyyyyyyyy",
+    "channels": ["UCxxxxxxxxxxxxxxxxxxxxxx", "UCzzzzzzzzzzzzzzzzzzzzzz"]
+  },
+  "Games": {
+    "playlist": "PLbbbbbbbbbbbbbbbbbbbbbb",
+    "channels": ["UCaaaaaaaaaaaaaaaaaaaaaa"]
+  }
+}
+```
+
+Cada canal pode aparecer em um único tema e cada playlist em um único tema. O nome do
+tema aparece no resumo de cada execução (aba **Summary** do Actions).
+
+**Formato simples (legado, continua aceito):**
 ```json
 {
   "UCxxxxxxxxxxxxxxxxxxxxxx": "PLyyyyyyyyyyyyyyyyyyyyyy",
-  "UCaaaaaaaaaaaaaaaaaaaaa": "PLbbbbbbbbbbbbbbbbbbbbbb"
+  "UCaaaaaaaaaaaaaaaaaaaaaa": "PLbbbbbbbbbbbbbbbbbbbbbb"
 }
 ```
 
@@ -98,12 +115,15 @@ youtube-playlist-bot/
 │   └── processor.py     # regras de negócio, orquestração e resumo da execução
 ├── tests/               # testes unitários (pytest)
 ├── watcher.py           # entrypoint (chamado pelo GitHub Actions)
+├── AGENTS.md            # instruções para agentes de IA (fonte única)
+├── CLAUDE.md            # aponta para AGENTS.md
 ├── bootstrap.py         # gera o GOOGLE_TOKEN_JSON localmente
 ├── pyproject.toml       # configuração do ruff e do pytest
 ├── requirements.txt     # dependências de produção
 ├── requirements-dev.txt # dependências de desenvolvimento
 └── .github/
-    ├── dependabot.yml   # atualização mensal de dependências
+    ├── copilot-instructions.md  # aponta para AGENTS.md
+    ├── dependabot.yml   # atualização mensal, agrupada em um PR por ecossistema
     └── workflows/
         ├── youtube.yml  # execução do bot a cada 3 horas
         └── ci.yml       # lint + testes em push/PR
@@ -126,3 +146,9 @@ A quota padrão é de 10.000 unidades/dia. Cada inserção custa 50 unidades e c
 ## Agendamento
 
 O GitHub **desativa workflows agendados em repositórios públicos após 60 dias sem commits**. Se o bot parar de rodar, vá em `Actions → YouTube -> Playlist (bot) → Enable workflow`.
+
+## Branches
+
+O repositório mantém apenas a `main`. Os PRs do Dependabot chegam agrupados (um por mês
+por ecossistema) e, com a opção **Settings → General → Automatically delete head
+branches** ligada, a branch some sozinha depois do merge.
